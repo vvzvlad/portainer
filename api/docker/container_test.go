@@ -105,6 +105,8 @@ type standOp struct {
 	name      string // rename/create target name, or the image reference of a pull
 	force     bool   // removal force flag
 	timeout   string // stop grace period, as sent on the wire ("" when unset)
+
+	endpoints map[string]*network.EndpointSettings // endpoint settings sent with create (by network name) or connect (by network id)
 }
 
 // containerID is the container a call targets, empty for one that targets none
@@ -188,6 +190,9 @@ type dockerStand struct {
 	pullStall  time.Duration                   // how long a pull stalls PART WAY THROUGH its progress stream
 	pings      int                             // /_ping calls answered, i.e. SDK clients that reached the stand
 	targets    map[string]string               // call verb -> the agent target header that call carried
+	macs       map[string]string               // network name -> MAC address the original runs with
+	requested  string                          // Config.MacAddress of the original
+	sentMACs   map[string]map[string]string    // container id -> network -> MAC address asked for in create or connect
 }
 
 // newStand builds the stand's state, with nothing serving it yet. The wirings
@@ -207,6 +212,7 @@ func newStand() *dockerStand {
 		networks:   map[string]string{standNetwork: standNetworkID},
 		attached:   map[string]map[string]bool{standOldID: {standNetworkID: true}},
 		targets:    map[string]string{},
+		sentMACs:   map[string]map[string]string{},
 	}
 }
 
@@ -550,7 +556,7 @@ func (s *dockerStand) inspectResponse(id string) container.InspectResponse {
 	networks := make(map[string]*network.EndpointSettings, len(s.networks))
 	for name, netID := range s.networks {
 		if s.attached[id][netID] {
-			networks[name] = &network.EndpointSettings{NetworkID: netID}
+			networks[name] = &network.EndpointSettings{NetworkID: netID, MacAddress: s.macs[name]}
 		}
 	}
 
@@ -562,7 +568,7 @@ func (s *dockerStand) inspectResponse(id string) container.InspectResponse {
 			State:      &container.State{Running: s.running[id]},
 			HostConfig: &container.HostConfig{AutoRemove: id == standOldID && s.autoRemove},
 		},
-		Config:          &container.Config{Image: standImage},
+		Config:          &container.Config{Image: standImage, MacAddress: s.requested},
 		NetworkSettings: &container.NetworkSettings{Networks: networks},
 	}
 }
@@ -584,7 +590,17 @@ func stripAPIVersion(path string) string {
 func decodeStandOp(r *http.Request, path string) (standOp, bool) {
 	switch {
 	case r.Method == http.MethodPost && path == "/containers/create":
-		return standOp{verb: "create", name: r.URL.Query().Get("name")}, true
+		var body container.CreateRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return standOp{}, false
+		}
+
+		op := standOp{verb: "create", name: r.URL.Query().Get("name")}
+		if body.NetworkingConfig != nil {
+			op.endpoints = body.NetworkingConfig.EndpointsConfig
+		}
+
+		return op, true
 
 	case r.Method == http.MethodPost && path == "/images/create":
 		// What the SDK's ImagePull sends: the fully qualified name and the tag as two
@@ -615,12 +631,17 @@ func decodeStandOp(r *http.Request, path string) (standOp, bool) {
 			break
 		}
 
-		var body struct{ Container string }
+		var body network.ConnectOptions
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return standOp{}, false
 		}
 
-		return standOp{verb: action, id: netID, container: body.Container}, true
+		op := standOp{verb: action, id: netID, container: body.Container}
+		if body.EndpointConfig != nil {
+			op.endpoints = map[string]*network.EndpointSettings{netID: body.EndpointConfig}
+		}
+
+		return op, true
 	}
 
 	return standOp{}, false
@@ -661,6 +682,16 @@ func (s *dockerStand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// carries the same target, so the last one seen is that recreate's answer, and
 	// keeping it per verb is what lets a test ask specifically what the PULL carried.
 	s.targets[op.verb] = r.Header.Get(portainer.PortainerAgentTargetHeader)
+	for name, endpointSettings := range op.endpoints {
+		id := op.container
+		if op.verb == "create" {
+			id = standNewID
+		}
+		if s.sentMACs[id] == nil {
+			s.sentMACs[id] = map[string]string{}
+		}
+		s.sentMACs[id][name] = endpointSettings.MacAddress
+	}
 	// The detail is looked up first so a test can single out one call of a verb
 	// (the rename BACK, say) without also scripting its sibling; the count-based
 	// script is last, for the calls a test cannot name.
@@ -908,6 +939,49 @@ func TestRecreateReplacesTheOriginalContainer(t *testing.T) {
 		"remove:" + standOldID,
 		"inspect:" + standNewID,
 	}, stand.recorded())
+}
+
+// TestRecreateAsksOnlyForTheRequestedMACAddress checks that a MAC address the
+// engine generated is not turned into a request, neither on the new container nor
+// on the original when it is put back. The new container fails to start, so one
+// recreate sends the settings of both.
+func TestRecreateAsksOnlyForTheRequestedMACAddress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		main  = "main"
+		extra = "extra"
+
+		generated = "02:42:ac:12:00:04"
+	)
+
+	f := func(name, requested, running, want string) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			svc, stand, endpoint := newRecreateStand(t)
+			stand.withNetworks(map[string]string{main: main, extra: extra})
+			stand.requested = requested
+			stand.macs = map[string]string{main: running, extra: "02:42:ac:13:00:02"}
+			stand.failCall("start:"+standNewID, standStartError)
+
+			_, err := svc.Recreate(t.Context(), endpoint, standOldID, false, "", "")
+			require.ErrorContains(t, err, standStartError)
+
+			stand.mu.Lock()
+			defer stand.mu.Unlock()
+
+			require.Equal(t, map[string]map[string]string{
+				standNewID: {main: want, extra: ""},
+				standOldID: {main: want, extra: ""},
+			}, stand.sentMACs)
+		})
+	}
+
+	f("generated", "", generated, "")
+	f("requested", "02:99:00:00:00:0a", "02:99:00:00:00:0a", "02:99:00:00:00:0a")
+	f("requested in another notation", "02-99-00-00-00-0A", "02:99:00:00:00:0a", "02:99:00:00:00:0a")
+	f("requested address not in use", "02:42:ac:12:00:08", generated, "")
 }
 
 // TestRecreatePullsTheImageBeforeReplacingTheContainer pins the forced-pull
