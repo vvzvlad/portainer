@@ -83,6 +83,7 @@ const (
 	standNetworkID  = "net-bridge"
 	standNetwork    = "bridge"
 	standImage      = "nginx:1.21"
+	standOldImageID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	standStartError = "new container refused to start"
 
 	// standPulledImage is what standImage normalises to once the reference is
@@ -99,18 +100,20 @@ const (
 // the decoding from the response keeps the routing in one place, so a test can
 // script a failure or a hook against the same identity the call log reports.
 type standOp struct {
-	verb      string // inspect, stop, start, rename, remove, create, connect, disconnect, pull
+	verb      string // inspect, stop, start, rename, remove, create, connect, disconnect, pull, image
 	id        string // container id, or network id for connect/disconnect
 	container string // container id, for connect/disconnect
-	name      string // rename/create target name, or the image reference of a pull
+	name      string // rename/create target name, the image reference of a pull or the id of an inspected image
 	force     bool   // removal force flag
 	timeout   string // stop grace period, as sent on the wire ("" when unset)
 
 	endpoints map[string]*network.EndpointSettings // endpoint settings sent with create (by network name) or connect (by network id)
+	config    *container.Config                    // container config sent with create
 }
 
 // containerID is the container a call targets, empty for one that targets none
-// (a create, which has no container yet, or a pull, which targets an image).
+// (a create, which has no container yet, or a pull or an image inspect, which
+// target an image).
 func (o standOp) containerID() string {
 	switch {
 	case o.container != "":
@@ -140,7 +143,7 @@ func (o standOp) detail() string {
 	switch {
 	case o.verb == "rename":
 		return o.key() + "->" + o.name
-	case o.verb == "create", o.verb == "pull":
+	case o.verb == "create", o.verb == "pull", o.verb == "image":
 		return o.key() + ":" + o.name
 	case o.verb == "remove" && o.force:
 		return o.key() + ":force"
@@ -193,6 +196,10 @@ type dockerStand struct {
 	macs       map[string]string               // network name -> MAC address the original runs with
 	requested  string                          // Config.MacAddress of the original
 	sentMACs   map[string]map[string]string    // container id -> network -> MAC address asked for in create or connect
+	config     container.Config                // what inspect reports beside the image name and the MAC address
+	hostConfig container.HostConfig            // what inspect reports beside AutoRemove
+	image      *container.Config               // config of the image the original was created from
+	created    *container.Config               // config the new container was asked for with
 }
 
 // newStand builds the stand's state, with nothing serving it yet. The wirings
@@ -560,15 +567,19 @@ func (s *dockerStand) inspectResponse(id string) container.InspectResponse {
 		}
 	}
 
+	config, hostConfig := s.config, s.hostConfig
+	config.Image, config.MacAddress = standImage, s.requested
+	hostConfig.AutoRemove = id == standOldID && s.autoRemove
+
 	return container.InspectResponse{
 		ContainerJSONBase: &container.ContainerJSONBase{
 			ID:         id,
 			Name:       s.names[id],
-			Image:      "sha256:" + strings.Repeat("a", 64),
+			Image:      standOldImageID,
 			State:      &container.State{Running: s.running[id]},
-			HostConfig: &container.HostConfig{AutoRemove: id == standOldID && s.autoRemove},
+			HostConfig: &hostConfig,
 		},
-		Config:          &container.Config{Image: standImage, MacAddress: s.requested},
+		Config:          &config,
 		NetworkSettings: &container.NetworkSettings{Networks: networks},
 	}
 }
@@ -595,7 +606,7 @@ func decodeStandOp(r *http.Request, path string) (standOp, bool) {
 			return standOp{}, false
 		}
 
-		op := standOp{verb: "create", name: r.URL.Query().Get("name")}
+		op := standOp{verb: "create", name: r.URL.Query().Get("name"), config: body.Config}
 		if body.NetworkingConfig != nil {
 			op.endpoints = body.NetworkingConfig.EndpointsConfig
 		}
@@ -608,6 +619,9 @@ func decodeStandOp(r *http.Request, path string) (standOp, bool) {
 		// asked for. The id is left empty on purpose — a pull targets no container, so
 		// the "is this container still there" check must not fire on it.
 		return standOp{verb: "pull", name: r.URL.Query().Get("fromImage") + ":" + r.URL.Query().Get("tag")}, true
+
+	case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
+		return standOp{verb: "image", name: strings.TrimSuffix(strings.TrimPrefix(path, "/images/"), "/json")}, true
 
 	case strings.HasPrefix(path, "/containers/"):
 		id, action, _ := strings.Cut(strings.TrimPrefix(path, "/containers/"), "/")
@@ -764,11 +778,16 @@ func (s *dockerStand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(s.inspectResponse(op.id))
 
+	case "image":
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": op.name, "Config": s.image})
+
 	case "create":
 		s.mu.Lock()
 		holder, taken := s.nameHolder(op.name)
 		if !taken {
 			s.names[standNewID] = op.name
+			s.created = op.config
 		}
 		s.mu.Unlock()
 
@@ -931,6 +950,7 @@ func TestRecreateReplacesTheOriginalContainer(t *testing.T) {
 
 	require.Equal(t, []string{
 		"inspect:" + standOldID,
+		"image:" + standOldImageID,
 		"stop:" + standOldID,
 		"rename:" + standOldID + "->" + standName + "-old",
 		"disconnect:" + standNetworkID + ":" + standOldID,
@@ -984,6 +1004,107 @@ func TestRecreateAsksOnlyForTheRequestedMACAddress(t *testing.T) {
 	f("requested address not in use", "02:42:ac:12:00:08", generated, "")
 }
 
+// TestRecreateAsksOnlyForTheUsersSettings checks that what the container inherited
+// from its image is not turned into a request, which would override the image the new
+// container is created from. The configs are the JSON the engine reports.
+func TestRecreateAsksOnlyForTheUsersSettings(t *testing.T) {
+	t.Parallel()
+
+	parse := func(t *testing.T, config string) *container.Config {
+		t.Helper()
+
+		parsed := &container.Config{}
+		require.NoError(t, json.Unmarshal([]byte(config), parsed))
+
+		return parsed
+	}
+
+	f := func(name, image, running, want string) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			svc, stand, endpoint := newRecreateStand(t)
+			stand.image, stand.config = parse(t, image), *parse(t, running)
+			require.NoError(t, json.Unmarshal([]byte(`{"PortBindings":{"80/tcp":[{"HostPort":"8080"}]}}`), &stand.hostConfig))
+
+			_, err := svc.Recreate(t.Context(), endpoint, standOldID, false, "", "")
+			require.NoError(t, err)
+
+			requested := parse(t, want)
+			requested.Image = standImage
+
+			stand.mu.Lock()
+			defer stand.mu.Unlock()
+
+			require.Equal(t, requested, stand.created)
+		})
+	}
+
+	f("lists and scalars",
+		`{"Env":["PATH=/bin","REVISION=1","TZ=UTC"],"Labels":{"org.version":"1","tier":"image","com.docker.compose.project":"p"},
+		  "ExposedPorts":{"80/tcp":{},"81/tcp":{}},"Volumes":{"/data":{}},"User":"app","WorkingDir":"/app/","StopSignal":"SIGINT"}`,
+		`{"Env":["TZ=Europe/Moscow","OWN=1","PATH=/bin","REVISION=1"],"Labels":{"org.version":"1","tier":"own","com.docker.compose.project":"p"},
+		  "ExposedPorts":{"80/tcp":{},"81/tcp":{},"82/tcp":{}},"Volumes":{"/data":{},"/own":{}},"User":"app","WorkingDir":"/app","StopSignal":"SIGINT"}`,
+		`{"Env":["TZ=Europe/Moscow","OWN=1"],"Labels":{"tier":"own","com.docker.compose.project":"p"},
+		  "ExposedPorts":{"80/tcp":{},"82/tcp":{}},"Volumes":{"/own":{}}}`)
+	f("own scalars",
+		`{"User":"app","WorkingDir":"/app","StopSignal":"SIGINT"}`,
+		`{"User":"root","WorkingDir":"/own","StopSignal":"SIGQUIT"}`,
+		`{"User":"root","WorkingDir":"/own","StopSignal":"SIGQUIT"}`)
+
+	f("working directory stored as the image has it", `{"WorkingDir":"/app/"}`, `{"WorkingDir":"/app/"}`, `{}`)
+
+	const command = `{"Entrypoint":["/run"],"Cmd":["serve"]}`
+
+	f("command from the image", command, command, `{}`)
+	f("own arguments", command, `{"Entrypoint":["/run"],"Cmd":["migrate"]}`, `{"Cmd":["migrate"]}`)
+	f("own entrypoint", command, `{"Entrypoint":["/own"],"Cmd":["serve"]}`, `{"Entrypoint":["/own"],"Cmd":["serve"]}`)
+	f("own entrypoint equal to the image's", command, `{"Entrypoint":["/run"]}`, `{"Entrypoint":["/run"]}`)
+	f("entrypoint reset", command, `{"Cmd":["migrate"]}`, `{"Entrypoint":[],"Cmd":["migrate"]}`)
+	f("entrypoint reset, command from the image", command, `{"Entrypoint":[],"Cmd":["serve"]}`, `{"Entrypoint":[]}`)
+
+	const check = `{"Healthcheck":{"Test":["CMD","old"],"Interval":30000000000,"Retries":3}}`
+
+	f("healthcheck from the image", check, check, `{"Healthcheck":{}}`)
+	f("own healthcheck interval", check,
+		`{"Healthcheck":{"Test":["CMD","old"],"Interval":5000000000,"Retries":3}}`, `{"Healthcheck":{"Interval":5000000000}}`)
+	f("own healthcheck", `{}`, check, check)
+}
+
+// TestRecreateWhenTheImageCannotBeRead checks that a missing image does not stand in
+// the way of a recreate, while an engine that fails to answer stops it before the
+// original is touched.
+func TestRecreateWhenTheImageCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	t.Run("gone", func(t *testing.T) {
+		t.Parallel()
+
+		svc, stand, endpoint := newRecreateStand(t)
+		stand.config.Env = []string{"REVISION=1"}
+		stand.failCallStatus("image", "No such image", http.StatusNotFound)
+
+		_, err := svc.Recreate(t.Context(), endpoint, standOldID, false, "", "")
+		require.NoError(t, err)
+
+		stand.mu.Lock()
+		defer stand.mu.Unlock()
+
+		require.Equal(t, []string{"REVISION=1"}, stand.created.Env)
+	})
+
+	t.Run("no answer", func(t *testing.T) {
+		t.Parallel()
+
+		svc, stand, endpoint := newRecreateStand(t)
+		stand.failCall("image", "engine is busy")
+
+		_, err := svc.Recreate(t.Context(), endpoint, standOldID, true, "", "")
+		require.ErrorContains(t, err, "engine is busy")
+		require.Equal(t, []string{"inspect:" + standOldID, "image:" + standOldImageID}, stand.recorded())
+	})
+}
+
 // TestRecreatePullsTheImageBeforeReplacingTheContainer pins the forced-pull
 // sequence: the image comes down FIRST, and only then does the recreate touch the
 // original. That ordering is what makes a failed pull harmless, and it is also
@@ -1006,6 +1127,7 @@ func TestRecreatePullsTheImageBeforeReplacingTheContainer(t *testing.T) {
 
 	require.Equal(t, []string{
 		"inspect:" + standOldID,
+		"image:" + standOldImageID,
 		"pull:" + standPulledImage,
 		"stop:" + standOldID,
 		"rename:" + standOldID + "->" + standName + "-old",
@@ -1137,6 +1259,7 @@ func TestRecreateLeavesTheOriginalUntouchedWhenThePullOutlivesItsBudget(t *testi
 	// all issued after the failed pull fails the test too.
 	require.Equal(t, []string{
 		"inspect:" + standOldID,
+		"image:" + standOldImageID,
 		"pull:" + standPulledImage,
 	}, stand.recorded(), "the pull was attempted, and not one step beyond it")
 
@@ -1167,6 +1290,7 @@ func TestRecreateCutsAPullOnALocalEndpointByItsOwnContext(t *testing.T) {
 
 	require.Equal(t, []string{
 		"inspect:" + standOldID,
+		"image:" + standOldImageID,
 		"pull:" + standPulledImage,
 	}, stand.recorded(), "the pull was attempted, and not one step beyond it")
 

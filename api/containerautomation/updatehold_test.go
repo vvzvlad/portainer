@@ -9,7 +9,6 @@ import (
 	"github.com/portainer/portainer/api/datastore"
 	"github.com/portainer/portainer/api/docker/images"
 
-	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/stretchr/testify/require"
 )
@@ -58,10 +57,7 @@ func TestUpdateStandaloneHoldsTheContainerItIsActingOn(t *testing.T) {
 			cli.inspectByID[oldID] = preUpdateInspect(oldID, ref)
 			cli.inspectByID[newID] = healthInspect(newID, tt.health)
 
-			rec := &fakeRecreator{seq: seq, result: &types.ContainerJSON{
-				ContainerJSONBase: &container.ContainerJSONBase{ID: newID, Image: newImageID},
-				Config:            &container.Config{Image: ref},
-			}}
+			rec := &fakeRecreator{seq: seq, result: recreated(newID, ref)}
 
 			s := &Service{
 				baseCtx:          context.Background(),

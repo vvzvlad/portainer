@@ -22,11 +22,22 @@ const (
 )
 
 // preUpdateInspect is the pre-update ContainerInspect the standalone path issues
-// on the OLD container to capture its original image ref + healthcheck (so the
-// rollback health gate is armed).
+// on the OLD container to capture its original image ref.
 func preUpdateInspect(id, ref string) container.InspectResponse {
 	return container.InspectResponse{
 		ContainerJSONBase: &container.ContainerJSONBase{ID: id, Image: oldImageID},
+		Config: &container.Config{
+			Image:       ref,
+			Healthcheck: &container.HealthConfig{Test: []string{"CMD", "true"}},
+		},
+	}
+}
+
+// recreated is the NEW container a recreate returns, with the healthcheck that arms
+// the rollback health gate.
+func recreated(id, ref string) *types.ContainerJSON {
+	return &types.ContainerJSON{
+		ContainerJSONBase: &container.ContainerJSONBase{ID: id, Image: newImageID},
 		Config: &container.Config{
 			Image:       ref,
 			Healthcheck: &container.HealthConfig{Test: []string{"CMD", "true"}},
@@ -75,10 +86,7 @@ func TestUpdateStandaloneHappyPathCleansUpAfterHealthGate(t *testing.T) {
 	cli.inspectByID[oldID] = preUpdateInspect(oldID, ref)
 	cli.inspectByID[newID] = healthInspect(newID, container.Healthy)
 
-	rec := &fakeRecreator{seq: seq, result: &types.ContainerJSON{
-		ContainerJSONBase: &container.ContainerJSONBase{ID: newID, Image: newImageID},
-		Config:            &container.Config{Image: ref},
-	}}
+	rec := &fakeRecreator{seq: seq, result: recreated(newID, ref)}
 
 	s := &Service{
 		baseCtx:          context.Background(),
@@ -120,6 +128,42 @@ func TestUpdateStandaloneHappyPathCleansUpAfterHealthGate(t *testing.T) {
 	require.Zero(t, rollbacks, "no rollback on the happy path")
 }
 
+// TestUpdateStandaloneAcceptsAnImageWithoutAHealthcheck checks that an update to an
+// image that dropped its healthcheck is accepted: the new container never reports a
+// health status, so a gate armed by the old container's healthcheck would roll a
+// working update back.
+func TestUpdateStandaloneAcceptsAnImageWithoutAHealthcheck(t *testing.T) {
+	const (
+		oldID = "old-id"
+		newID = "new-id"
+		ref   = "nginx:1.21"
+	)
+
+	seq := &callSeq{}
+	notif := &seqNotifier{seq: seq}
+
+	cli := newFakeDockerClient(seq)
+	cli.inspectByID[oldID] = preUpdateInspect(oldID, ref)
+	cli.inspectByID[newID] = healthInspect(newID, container.NoHealthcheck)
+
+	result := recreated(newID, ref)
+	result.Config.Healthcheck = &container.HealthConfig{}
+
+	s := &Service{
+		baseCtx:          context.Background(),
+		containerService: &fakeRecreator{seq: seq, result: result},
+		notifier:         notif,
+		rolledBack:       map[string]rolledBackTarget{},
+	}
+
+	c := UpdateCandidate{ID: oldID, Name: "web", ImageID: oldImageID, Image: ref}
+	s.updateStandalone(cli, &portainer.Endpoint{ID: 1}, c, updateOptions{rollback: true, rollbackTimeout: time.Nanosecond})
+
+	require.Equal(t, 1, countPrefix(seq.snapshot(), "recreate:"), "no rollback recreate")
+	_, updates := notif.only(EventUpdated)
+	require.Equal(t, 1, updates, "the update is accepted")
+}
+
 // TestUpdateStandaloneRollbackPreservesTarget locks in the rollback-path wiring:
 // a new container that fails the health gate is rolled back to the previous image
 // (re-tag -> recreate on the old image with NO pull), EventRollback (not
@@ -144,10 +188,7 @@ func TestUpdateStandaloneRollbackPreservesTarget(t *testing.T) {
 	cli.inspectByID[oldID] = preUpdateInspect(oldID, ref)
 	cli.inspectByID[newID] = healthInspect(newID, container.Unhealthy)
 
-	rec := &fakeRecreator{seq: seq, result: &types.ContainerJSON{
-		ContainerJSONBase: &container.ContainerJSONBase{ID: newID, Image: newImageID},
-		Config:            &container.Config{Image: ref},
-	}}
+	rec := &fakeRecreator{seq: seq, result: recreated(newID, ref)}
 
 	s := &Service{
 		baseCtx:          context.Background(),

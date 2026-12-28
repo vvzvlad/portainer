@@ -208,15 +208,15 @@ func (s *Service) updateEndpoint(endpoint *portainer.Endpoint, scope string, opt
 }
 
 // updateStandalone recreates a container with a re-pull of its image,
-// then (when rollback is enabled and the container has a healthcheck) holds a
+// then (when rollback is enabled and the new container has a healthcheck) holds a
 // health gate over the new container and rolls back to the previous image if it
 // fails to become healthy. The old-image cleanup is deliberately ordered AFTER
 // the health gate, so the rollback target is never removed before the update is
 // confirmed good.
 //
-// Sequence: capture old image id + original ref + healthcheck -> recreate(pull)
-// -> [health gate] -> on healthy: cleanup (if enabled); on unhealthy: rollback
-// (never cleanup).
+// Sequence: capture old image id + original ref -> recreate(pull) -> [health
+// gate] -> on healthy: cleanup (if enabled); on unhealthy: rollback (never
+// cleanup).
 func (s *Service) updateStandalone(cli dockerClient, endpoint *portainer.Endpoint, c UpdateCandidate, opts updateOptions) {
 	endpointID := int(endpoint.ID)
 
@@ -252,14 +252,12 @@ func (s *Service) updateStandalone(cli dockerClient, endpoint *portainer.Endpoin
 
 	// Capture the pre-update image identity for a possible rollback. The container
 	// list gives us the old image id; an inspect adds the original reference (re-tag
-	// target), whether a usable healthcheck exists, and the healthcheck start_period
-	// (which must be waited out before deciding). We only health-gate when rollback
-	// is enabled, the container has a healthcheck, we resolved both the old image id
-	// and its reference, and that reference is a proper tag (a digest-pinned or bare
-	// image id cannot be re-tagged, so the gate could never roll back).
+	// target). We only health-gate when rollback is enabled, we resolved both the old
+	// image id and its reference, that reference is a proper tag (a digest-pinned or
+	// bare image id cannot be re-tagged, so the gate could never roll back), and the
+	// new container turns out to have a healthcheck.
 	oldImageID := c.ImageID
 	var originalRef string
-	var startPeriod time.Duration
 	healthGated := false
 	if opts.rollback {
 		// Bound the inspect like every other engine call so a hung/unreachable engine
@@ -275,14 +273,8 @@ func (s *Service) updateStandalone(cli dockerClient, endpoint *portainer.Endpoin
 			if oldImageID == "" {
 				oldImageID = inspect.Image
 			}
-			if hc := inspect.Config.Healthcheck; hc != nil {
-				startPeriod = hc.StartPeriod
-			}
 
 			switch {
-			case !hasHealthGate(inspect.Config.Healthcheck):
-				log.Info().Str("container_id", c.ID).Int("endpoint_id", endpointID).
-					Msg("auto-update: container has no healthcheck, updating without a rollback gate")
 			case oldImageID == "" || originalRef == "":
 				log.Info().Str("container_id", c.ID).Int("endpoint_id", endpointID).
 					Msg("auto-update: unable to resolve previous image identity, updating without a rollback gate")
@@ -381,6 +373,21 @@ func (s *Service) updateStandalone(cli dockerClient, endpoint *portainer.Endpoin
 		// hold above, not by id.
 		s.acquireUpdateHold(endpoint.ID, newContainer.ID)
 		defer s.releaseUpdateHold(endpoint.ID, newContainer.ID)
+	}
+
+	// The healthcheck is the new container's own: it comes from the new image, which
+	// may have dropped or changed it, unless the user set one.
+	var startPeriod time.Duration
+	if healthGated {
+		hc := newContainer.Config.Healthcheck
+
+		healthGated = hasHealthGate(hc)
+		if healthGated {
+			startPeriod = hc.StartPeriod
+		} else {
+			log.Info().Str("container_id", newContainer.ID).Int("endpoint_id", endpointID).
+				Msg("auto-update: container has no healthcheck, updated without a rollback gate")
+		}
 	}
 
 	// Health gate: roll back if the new container does not become healthy in time.

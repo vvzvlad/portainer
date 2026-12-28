@@ -3,6 +3,8 @@ package docker
 import (
 	"context"
 	"net"
+	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types"
 	dockercontainer "github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/network"
 	sdkclient "github.com/docker/docker/client"
 	"github.com/pkg/errors"
@@ -175,6 +178,102 @@ func clearGeneratedMacAddrs(requested string, networks map[string]*network.Endpo
 	}
 
 	return cleared
+}
+
+// composeLabelPrefix starts every label Compose puts on a container it creates. It
+// puts some of them (project, service, version) on the images it builds as well.
+const composeLabelPrefix = "com.docker.compose."
+
+// clearImageDefaults removes from a container's config what it inherited from img,
+// the image it was created from, and leaves what the user asked for.
+//
+// Inspect reports the config with the image's merged into it (merge in the engine's
+// daemon/commit.go), while in a create every field is a request that wins over the
+// image. Passed back whole, the old image's environment, labels, command and
+// healthcheck would override those of the image the new container is created from.
+//
+// A user's value equal to the image's cannot be told from an inherited one, so it is
+// dropped too and follows the new image.
+func clearImageDefaults(container *dockercontainer.InspectResponse, img image.InspectResponse) {
+	config, inherited := container.Config, img.Config
+	if inherited == nil {
+		return
+	}
+
+	config.Env = slices.DeleteFunc(config.Env, func(env string) bool {
+		return slices.Contains(inherited.Env, env)
+	})
+
+	for name, value := range inherited.Labels {
+		// A Compose label the image carries too still belongs to the container: without
+		// it the container drops out of its project.
+		if config.Labels[name] == value && !strings.HasPrefix(name, composeLabelPrefix) {
+			delete(config.Labels, name)
+		}
+	}
+
+	for port := range config.ExposedPorts {
+		_, exposed := inherited.ExposedPorts[string(port)]
+		// The engine publishes only exposed ports, so a published one stays requested
+		// in case the new image no longer exposes it.
+		_, published := container.HostConfig.PortBindings[port]
+
+		if exposed && !published {
+			delete(config.ExposedPorts, port)
+		}
+	}
+
+	for volume := range inherited.Volumes {
+		delete(config.Volumes, volume)
+	}
+
+	// The engine takes the image's Cmd only when the request has no Entrypoint, so the
+	// Cmd beside an entrypoint of the user's own is the user's too. An entrypoint equal
+	// to the image's is the user's own when the image has a Cmd and the container has
+	// none.
+	reset := len(config.Entrypoint) == 0 && len(inherited.Entrypoint) > 0
+	fromImage := slices.Equal(config.Entrypoint, inherited.Entrypoint) && (len(config.Cmd) > 0 || len(inherited.Cmd) == 0)
+
+	if reset || fromImage {
+		config.Entrypoint = nil
+		if reset {
+			// Only an empty list keeps the user's reset: inspect may report it as null,
+			// which in a create asks for the image's entrypoint.
+			config.Entrypoint = []string{}
+		}
+
+		if slices.Equal(config.Cmd, inherited.Cmd) {
+			config.Cmd = nil
+		}
+	}
+
+	// The engine merges a healthcheck field by field, zero meaning "from the image".
+	if check, base := config.Healthcheck, inherited.Healthcheck; check != nil && base != nil {
+		if slices.Equal(check.Test, base.Test) {
+			check.Test = nil
+		}
+
+		clearIfEqual(&check.Interval, base.Interval)
+		clearIfEqual(&check.Timeout, base.Timeout)
+		clearIfEqual(&check.StartPeriod, base.StartPeriod)
+		clearIfEqual(&check.StartInterval, base.StartInterval)
+		clearIfEqual(&check.Retries, base.Retries)
+	}
+
+	clearIfEqual(&config.User, inherited.User)
+	clearIfEqual(&config.StopSignal, inherited.StopSignal)
+
+	// Engines differ in whether they store an inherited directory cleaned.
+	if path.Clean(config.WorkingDir) == path.Clean(inherited.WorkingDir) {
+		config.WorkingDir = ""
+	}
+}
+
+// clearIfEqual zeroes value when it equals inherited.
+func clearIfEqual[T comparable](value *T, inherited T) {
+	if *value == inherited {
+		*value = *new(T)
+	}
 }
 
 // pullBudget is the whole time budget of one image pull; both the pull client's
@@ -373,6 +472,20 @@ func (c *ContainerService) Recreate(ctx context.Context, endpoint *portainer.End
 		log.Debug().Str("image", container.Config.Image).Msg("new image with tag")
 
 		container.Config.Image = img.FullName()
+	}
+
+	// The config is reduced to what the user asked for, the rest comes from the image
+	// the new container is created from.
+	switch oldImage, err := cli.ImageInspect(ctx, container.Image); {
+	case cerrdefs.IsNotFound(err):
+		// The image of a stopped container can be removed by force. Nothing tells its
+		// values from the user's then, so all of them are kept.
+		log.Warn().Err(err).Str("container_id", containerId).Str("image_id", container.Image).
+			Msg("the image of the container no longer exists, the new container keeps the settings inherited from it")
+	case err != nil:
+		return nil, errors.Wrap(err, "fetch image information error")
+	default:
+		clearImageDefaults(&container, oldImage)
 	}
 
 	// 1. pull image if you need force pull
